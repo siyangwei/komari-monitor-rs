@@ -28,18 +28,32 @@ pub async fn exec_command(
         json::from_str(utf8_str).map_err(|_| "Failed to parse RemoteExec".to_string())?;
 
     let exec = tokio::spawn(async move {
-        let Ok(child) = Command::new("bash")
-            .arg("-c")
-            .arg(&remote_exec.command) // Avoid cloning
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        else {
-            return Err("failed to execute process".to_string());
+        #[cfg(windows)]
+        let mut process = {
+            let mut process = Command::new("bash");
+            process.arg("-c").arg(&remote_exec.command);
+            process
+        };
+        #[cfg(not(windows))]
+        let mut process = {
+            let shell = if std::path::Path::new("/bin/bash").exists() {
+                "bash"
+            } else {
+                "sh"
+            };
+            let mut process = Command::new(shell);
+            process.arg("-c").arg(&remote_exec.command);
+            process
+        };
+        process.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = match process.spawn() {
+            Ok(child) => child,
+            Err(e) => return (-1, format!("failed to execute process: {e}")),
         };
 
-        let Ok(output) = child.wait_with_output().await else {
-            return Err("failed to get process output".to_string());
+        let output = match child.wait_with_output().await {
+            Ok(output) => output,
+            Err(e) => return (-1, format!("failed to get process output: {e}")),
         };
 
         let stdout_str = String::from_utf8_lossy(&output.stdout);
@@ -47,11 +61,12 @@ pub async fn exec_command(
 
         let status = output.status.code().unwrap_or(1);
 
-        Ok((status, format!("{stdout_str}{stderr_str}"))) // Simplify string concatenation
+        (status, format!("{stdout_str}{stderr_str}"))
     });
 
-    let Ok(Ok((status, output))) = exec.await else {
-        return Err("failed to execute process".to_string());
+    let (status, output) = match exec.await {
+        Ok(result) => result,
+        Err(e) => (-1, format!("failed to join process task: {e}")),
     };
 
     let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
