@@ -164,15 +164,24 @@ where
         }
     });
 
-    tokio::select! {
-        _ = &mut pty_to_ws_task => info!("PTY -> WebSocket task finished."),
-        _ = &mut ws_to_pty_task => info!("WebSocket -> PTY task finished."),
-    }
+    let pty_finished = tokio::select! {
+        _ = &mut pty_to_ws_task => {
+            info!("PTY -> WebSocket task finished.");
+            true
+        }
+        _ = &mut ws_to_pty_task => {
+            info!("WebSocket -> PTY task finished.");
+            false
+        }
+    };
 
-    pty_to_ws_task.abort();
-    ws_to_pty_task.abort();
-    let _ = pty_to_ws_task.await;
-    let _ = ws_to_pty_task.await;
+    if pty_finished {
+        ws_to_pty_task.abort();
+        let _ = ws_to_pty_task.await;
+    } else {
+        pty_to_ws_task.abort();
+        let _ = pty_to_ws_task.await;
+    }
 
     info!("Closing session, terminating child process...");
     if let Err(e) = child.kill() {
