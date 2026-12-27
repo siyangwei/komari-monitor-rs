@@ -33,12 +33,11 @@ mod command_parser;
 mod data_struct;
 mod dry_run;
 mod get_info;
+mod protocol;
 mod rustls_config;
 mod utils;
 
-type LockedWriter = Arc<
-    Mutex<SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>>,
->;
+type LockedWriter = Arc<Mutex<SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>>>;
 
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_PING_PERIOD: Duration = Duration::from_secs(15);
@@ -162,25 +161,18 @@ async fn main() {
 
     loop {
         info!("Connecting to real-time WebSocket server...");
-        let ws_stream = match connect_ws(
-            &connection_urls.ws_real_time,
-            args.tls,
-            args.ignore_unsafe_cert,
-        )
-        .await
-        {
-            Ok(ws_stream) => ws_stream,
-            Err(e) => {
-                error!("Failed to connect to WebSocket server: {e}");
-                let wait = reconnect_wait(reconnect_delay);
-                info!("Retrying real-time WebSocket connection in {wait:?}");
-                sleep(wait).await;
-                reconnect_delay = reconnect_delay
-                    .saturating_mul(2)
-                    .min(MAX_RECONNECT_DELAY);
-                continue;
-            }
-        };
+        let ws_stream =
+            match connect_ws(&connection_urls.rpc_ws, args.tls, args.ignore_unsafe_cert).await {
+                Ok(ws_stream) => ws_stream,
+                Err(e) => {
+                    error!("Failed to connect to WebSocket server: {e}");
+                    let wait = reconnect_wait(reconnect_delay);
+                    info!("Retrying real-time WebSocket connection in {wait:?}");
+                    sleep(wait).await;
+                    reconnect_delay = reconnect_delay.saturating_mul(2).min(MAX_RECONNECT_DELAY);
+                    continue;
+                }
+            };
 
         let connected_at = Instant::now();
         let (write, mut read) = ws_stream.split();
@@ -216,7 +208,7 @@ async fn main() {
 
         let basic_info = BasicInfo::build(&sysinfo_sys, args.fake, &args.ip_provider).await;
 
-        basic_info.push(connection_urls.basic_info.clone(), args.ignore_unsafe_cert);
+        basic_info.push(connection_urls.rpc_http.clone(), args.ignore_unsafe_cert);
 
         let report_period = Duration::from_millis(args.realtime_info_interval.max(1));
         let mut report_interval = interval(report_period);
@@ -278,10 +270,12 @@ async fn main() {
                 network_interval,
             );
 
-            let json = json::to_string(&real_time);
+            let report_json = json::to_string(&real_time);
+            let params = format!("{{\"report\":{report_json}}}");
+            let payload = protocol::notification(protocol::METHOD_AGENT_REPORT, &params);
                     if let Err(e) = send_ws_message(
                         &locked_write,
-                        Message::Text(Utf8Bytes::from(json)),
+                        Message::Text(Utf8Bytes::from(payload)),
                     ).await {
                         break Err(e);
                     }
@@ -291,7 +285,10 @@ async fn main() {
             }
         };
 
-        error!("Real-time WebSocket disconnected: {}", connection_result.unwrap_err());
+        error!(
+            "Real-time WebSocket disconnected: {}",
+            connection_result.unwrap_err()
+        );
 
         // 尽力发送关闭帧，但绝不让清理过程拖延重连。
         let _ = timeout(WS_CLOSE_TIMEOUT, async {
@@ -314,9 +311,7 @@ async fn main() {
         info!("Retrying real-time WebSocket connection in {wait:?}");
         sleep(wait).await;
         if !stable {
-            reconnect_delay = reconnect_delay
-                .saturating_mul(2)
-                .min(MAX_RECONNECT_DELAY);
+            reconnect_delay = reconnect_delay.saturating_mul(2).min(MAX_RECONNECT_DELAY);
         }
     }
 }

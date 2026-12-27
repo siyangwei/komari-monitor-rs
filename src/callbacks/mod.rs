@@ -2,11 +2,12 @@ use crate::callbacks::exec::exec_command;
 use crate::callbacks::ping::ping_target;
 use crate::callbacks::pty::{get_pty_ws_link, handle_pty_session};
 use crate::command_parser::Args;
+use crate::protocol;
 use crate::utils::{ConnectionUrls, connect_ws};
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
-use log::{debug, error, info};
-use miniserde::{Deserialize, Serialize, json};
+use log::{debug, error};
+use miniserde::{Deserialize, json};
 use std::sync::Arc;
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, watch};
@@ -18,9 +19,10 @@ pub mod exec;
 pub mod ping;
 pub mod pty;
 
-#[derive(Serialize, Deserialize)]
-struct Msg {
-    message: String,
+#[derive(Deserialize)]
+struct RpcMessage {
+    method: String,
+    params: json::Value,
 }
 
 type Reader = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
@@ -55,34 +57,31 @@ pub async fn handle_callbacks(
             _ => continue,
         };
 
-        info!("Received message from main server: {}", utf8.as_str());
-
-        let json: Msg = if let Ok(value) = json::from_str(utf8.as_str()) {
+        let rpc: RpcMessage = if let Ok(value) = json::from_str(utf8.as_str()) {
             value
         } else {
+            debug!(
+                "Ignoring non-JSON-RPC message from main server: {}",
+                utf8.as_str()
+            );
             continue;
         };
 
-        let utf8_cloned = utf8.clone();
+        let method = rpc.method;
+        let params_json = json::to_string(&rpc.params);
+        debug!("Received JSON-RPC method from main server: {method}");
 
-        match json.message.as_str() {
-            "exec" => {
+        match method.as_str() {
+            protocol::METHOD_AGENT_EXEC => {
                 if args.terminal {
-                    tokio::spawn({
-                        let utf8_cloned_for_exec = utf8_cloned.clone();
-                        let exec_callback_url = connection_urls.exec_callback.clone();
-                        let ignore_unsafe_cert = args.ignore_unsafe_cert;
+                    let exec_callback_url = connection_urls.rpc_http.clone();
+                    let ignore_unsafe_cert = args.ignore_unsafe_cert;
 
-                        async move {
-                            if let Err(e) = exec_command(
-                                &utf8_cloned_for_exec,
-                                exec_callback_url,
-                                &ignore_unsafe_cert,
-                            )
-                            .await
-                            {
-                                error!("Exec Error: {e}");
-                            }
+                    tokio::spawn(async move {
+                        if let Err(e) =
+                            exec_command(&params_json, exec_callback_url, &ignore_unsafe_cert).await
+                        {
+                            error!("Exec Error: {e}");
                         }
                     });
                 } else {
@@ -90,22 +89,26 @@ pub async fn handle_callbacks(
                 }
             }
 
-            "ping" => {
+            protocol::METHOD_AGENT_PING => {
                 let locked_write_for_ping = locked_writer.clone();
                 tokio::spawn(async move {
-                    match ping_target(&utf8_cloned).await {
-                        Ok(json_res) => {
-                            info!("Ping successful: {}", json::to_string(&json_res));
+                    match ping_target(&params_json).await {
+                        Ok(ping_result) => {
+                            let result_json = json::to_string(&ping_result);
+                            let payload = protocol::notification(
+                                protocol::METHOD_AGENT_PING_RESULT,
+                                &result_json,
+                            );
                             match timeout(WS_SEND_TIMEOUT, async {
                                 let mut write = locked_write_for_ping.lock().await;
-                                write
-                                    .send(Message::Text(Utf8Bytes::from(json::to_string(&json_res))))
-                                    .await
+                                write.send(Message::Text(Utf8Bytes::from(payload))).await
                             })
                             .await
                             {
                                 Ok(Ok(())) => {}
-                                Ok(Err(e)) => error!("Error occurred while pushing ping result: {e}"),
+                                Ok(Err(e)) => {
+                                    error!("Error occurred while pushing ping result: {e}")
+                                }
                                 Err(_) => error!(
                                     "Timed out after {WS_SEND_TIMEOUT:?} while pushing ping result"
                                 ),
@@ -118,14 +121,13 @@ pub async fn handle_callbacks(
                 });
             }
 
-            "terminal" => {
+            protocol::METHOD_AGENT_TERMINAL_REQUEST => {
                 if args.terminal {
                     let ws_terminal_url = connection_urls.clone().ws_terminal.clone();
                     let args = args.clone();
-                    let utf8_cloned = utf8_cloned.clone();
 
                     tokio::spawn(async move {
-                        let ws_url = match get_pty_ws_link(&utf8_cloned, &ws_terminal_url) {
+                        let ws_url = match get_pty_ws_link(&params_json, &ws_terminal_url) {
                             Ok(ws_url) => ws_url,
                             Err(e) => {
                                 error!("Failed to get PTY WebSocket URL: {e}");
@@ -150,7 +152,7 @@ pub async fn handle_callbacks(
                     error!("Terminal feature is disabled");
                 }
             }
-            _ => {}
+            _ => debug!("Ignoring unsupported JSON-RPC method: {method}"),
         }
     }
 }

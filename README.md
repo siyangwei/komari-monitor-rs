@@ -12,6 +12,10 @@ Agent
 
 ## 近期更新
 
+### Komari 1.7.0 v2 协议支持
+
+已适配 Komari 1.7.0 的 JSON-RPC v2 协议（`/api/clients/v2/rpc`），覆盖基础信息上报、实时数据上报、Ping、远程执行和 Web 终端。命令行参数保持兼容，仍然使用 `--http-server`、`--ws-server` 和 `--token`；仅支持 Komari 1.7.0 及以上版本。
+
 ### Windows Toast Notify
 
 由于安全性问题，现在默认情况下在 Windows 系统下运行时会发送 Windows 系统 Toast 通知，内容为:

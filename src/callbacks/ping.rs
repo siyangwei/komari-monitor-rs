@@ -16,7 +16,6 @@ use tokio::time::Instant;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct PingEvent {
-    message: String,
     ping_task_id: u64,
     ping_type: String,
     ping_target: String,
@@ -24,8 +23,6 @@ pub struct PingEvent {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct PingEventCallback {
-    #[serde(rename = "type")]
-    pub type_str: String,
     pub task_id: u64,
     pub ping_type: String,
     pub value: Option<i64>,
@@ -107,7 +104,6 @@ pub async fn ping_target(utf8_str: &str) -> Result<PingEventCallback, String> {
 
             if let Ok(()) = ping {
                 Ok(PingEventCallback {
-                    type_str: String::from("ping_result"),
                     task_id: ping_event.ping_task_id,
                     ping_type: String::from("tcp"),
                     value: i64::try_from(rtt.as_millis()).ok(),
@@ -115,7 +111,6 @@ pub async fn ping_target(utf8_str: &str) -> Result<PingEventCallback, String> {
                 })
             } else {
                 Ok(PingEventCallback {
-                    type_str: String::from("ping_result"),
                     task_id: ping_event.ping_task_id,
                     ping_type: String::from("tcp"),
                     value: Some(-1),
@@ -145,7 +140,6 @@ pub async fn ping_target(utf8_str: &str) -> Result<PingEventCallback, String> {
 
             if result {
                 Ok(PingEventCallback {
-                    type_str: String::from("ping_result"),
                     task_id: ping_event.ping_task_id,
                     ping_type: String::from("http"),
                     value: i64::try_from(start_time.elapsed().as_millis()).ok(),
@@ -153,7 +147,6 @@ pub async fn ping_target(utf8_str: &str) -> Result<PingEventCallback, String> {
                 })
             } else {
                 Ok(PingEventCallback {
-                    type_str: String::from("ping_result"),
                     task_id: ping_event.ping_task_id,
                     ping_type: String::from("http"),
                     value: Some(-1),
@@ -218,7 +211,6 @@ pub fn icmp_ipv4(ip: Ipv4Addr, task_id: u64) -> Result<PingEventCallback, String
         let finished_at = now.format(&Rfc3339).unwrap_or_default();
 
         return Ok(PingEventCallback {
-            type_str: String::from("ping_result"),
             task_id,
             ping_type: String::from("icmp"),
             value: Some(-1),
@@ -250,7 +242,6 @@ pub fn icmp_ipv4(ip: Ipv4Addr, task_id: u64) -> Result<PingEventCallback, String
             let finished_at = now.format(&Rfc3339).unwrap_or_default();
 
             return Ok(PingEventCallback {
-                type_str: String::from("ping_result"),
                 task_id,
                 ping_type: String::from("icmp"),
                 value: i64::try_from(rtt.as_millis()).ok(),
@@ -263,7 +254,6 @@ pub fn icmp_ipv4(ip: Ipv4Addr, task_id: u64) -> Result<PingEventCallback, String
     let finished_at = now.format(&Rfc3339).unwrap_or_default();
 
     Ok(PingEventCallback {
-        type_str: String::from("ping_result"),
         task_id,
         ping_type: String::from("icmp"),
         value: Some(-1),
@@ -300,7 +290,6 @@ pub fn icmp_ipv6(ip: Ipv6Addr, task_id: u64) -> Result<PingEventCallback, String
         let finished_at = now.format(&Rfc3339).unwrap_or_default();
 
         return Ok(PingEventCallback {
-            type_str: String::from("ping_result"),
             task_id,
             ping_type: String::from("icmp"),
             value: Some(-1),
@@ -332,7 +321,6 @@ pub fn icmp_ipv6(ip: Ipv6Addr, task_id: u64) -> Result<PingEventCallback, String
             let finished_at = now.format(&Rfc3339).unwrap_or_default();
 
             return Ok(PingEventCallback {
-                type_str: String::from("ping_result"),
                 task_id,
                 ping_type: String::from("icmp"),
                 value: i64::try_from(rtt.as_millis()).ok(),
@@ -345,7 +333,6 @@ pub fn icmp_ipv6(ip: Ipv6Addr, task_id: u64) -> Result<PingEventCallback, String
     let finished_at = now.format(&Rfc3339).unwrap_or_default();
 
     Ok(PingEventCallback {
-        type_str: String::from("ping_result"),
         task_id,
         ping_type: String::from("icmp"),
         value: Some(-1),

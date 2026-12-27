@@ -1,27 +1,27 @@
 use futures::{SinkExt, StreamExt};
 use log::{error, info};
-use miniserde::{Deserialize, Serialize};
+use miniserde::{Deserialize, json};
 use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::{sync::mpsc, task};
-use tokio_tungstenite::tungstenite::Bytes;
+use tokio_tungstenite::tungstenite::{Bytes, Utf8Bytes};
 use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Message};
+use url::Url;
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug, Clone)]
 pub struct TerminalEvent {
-    message: String,
     request_id: String,
 }
 
 pub fn get_pty_ws_link(utf8_str: &str, ws_terminal_url: &str) -> Result<String, String> {
-    let ping_event: TerminalEvent = miniserde::json::from_str(utf8_str)
-        .map_err(|_| "Failed to parse TerminalEvent".to_string())?;
-
-    Ok(format!(
-        "{ws_terminal_url}&id={request_id}",
-        request_id = ping_event.request_id
-    ))
+    let event: TerminalEvent =
+        json::from_str(utf8_str).map_err(|_| "Failed to parse TerminalEvent".to_string())?;
+    let mut url =
+        Url::parse(ws_terminal_url).map_err(|e| format!("Failed to parse terminal URL: {e}"))?;
+    url.query_pairs_mut().append_pair("id", &event.request_id);
+    Ok(url.into())
 }
 
 pub async fn handle_pty_session<S>(ws_stream: WebSocketStream<S>, cmd: &str) -> Result<(), String>
@@ -65,6 +65,7 @@ where
     info!("Terminal started in PTY, PID: {:?}", child.process_id());
 
     let (ws_sender, mut ws_receiver) = ws_stream.split();
+    let ws_sender = Arc::new(AsyncMutex::new(ws_sender));
     let (pty_to_ws_tx, mut pty_to_ws_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
     task::spawn_blocking(move || {
@@ -85,9 +86,10 @@ where
         }
     });
 
-    let pty_to_ws_task = tokio::spawn(async move {
-        let mut ws_sender = ws_sender;
+    let pty_ws_sender = ws_sender.clone();
+    let mut pty_to_ws_task = tokio::spawn(async move {
         while let Some(data) = pty_to_ws_rx.recv().await {
+            let mut ws_sender = pty_ws_sender.lock().await;
             if ws_sender
                 .send(Message::Binary(Bytes::from(data)))
                 .await
@@ -97,27 +99,62 @@ where
                 break;
             }
         }
+
+        // Tell the server that this terminal is finished (for example, after
+        // the shell exited) instead of making it wait for a reconnect.
+        let mut ws_sender = pty_ws_sender.lock().await;
+        let _ = ws_sender
+            .send(Message::Text(Utf8Bytes::from(
+                "{\"type\":\"terminate\"}".to_string(),
+            )))
+            .await;
     });
 
-    let ws_to_pty_task = tokio::spawn(async move {
+    let control_ws_sender = ws_sender.clone();
+    let mut ws_to_pty_task = tokio::spawn(async move {
         while let Some(result) = ws_receiver.next().await {
             match result {
-                Ok(msg) => match handle_ws_message(msg, &pty_writer) {
-                    Err(e) => {
-                        error!("Failed to handle WebSocket message: {e}");
+                Ok(Message::Ping(payload)) => {
+                    let mut ws_sender = control_ws_sender.lock().await;
+                    if ws_sender.send(Message::Pong(payload)).await.is_err() {
+                        error!("Failed to send WebSocket pong");
                         break;
                     }
-                    Ok(Some(resize)) => {
+                }
+                Ok(msg) => match handle_ws_message(msg, &pty_writer) {
+                    Ok(WsAction::None) => {}
+                    Ok(WsAction::Resize { cols, rows }) => {
                         if let Err(e) = pair.master.resize(PtySize {
-                            rows: resize.rows,
-                            cols: resize.cols,
+                            rows,
+                            cols,
                             pixel_width: 0,
                             pixel_height: 0,
                         }) {
                             error!("Failed to resize PTY: {e}");
                         }
                     }
-                    _ => {}
+                    Ok(WsAction::Heartbeat(id)) => {
+                        if let Some(id) = id {
+                            let payload = format!(
+                                "{{\"type\":\"heartbeat\",\"id\":{}}}",
+                                json::to_string(&id)
+                            );
+                            let mut ws_sender = control_ws_sender.lock().await;
+                            if ws_sender
+                                .send(Message::Text(Utf8Bytes::from(payload)))
+                                .await
+                                .is_err()
+                            {
+                                error!("Failed to echo terminal heartbeat");
+                                break;
+                            }
+                        }
+                    }
+                    Ok(WsAction::Terminate) => break,
+                    Err(e) => {
+                        error!("Failed to handle WebSocket message: {e}");
+                        break;
+                    }
                 },
                 Err(e) => {
                     error!("Error receiving message from WebSocket: {e}");
@@ -128,9 +165,14 @@ where
     });
 
     tokio::select! {
-        _ = pty_to_ws_task => info!("PTY -> WebSocket task finished."),
-        _ = ws_to_pty_task => info!("WebSocket -> PTY task finished."),
+        _ = &mut pty_to_ws_task => info!("PTY -> WebSocket task finished."),
+        _ = &mut ws_to_pty_task => info!("WebSocket -> PTY task finished."),
     }
+
+    pty_to_ws_task.abort();
+    ws_to_pty_task.abort();
+    let _ = pty_to_ws_task.await;
+    let _ = ws_to_pty_task.await;
 
     info!("Closing session, terminating child process...");
     if let Err(e) = child.kill() {
@@ -144,32 +186,75 @@ where
     Ok(())
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-struct NeedResize {
-    #[serde(rename = "type")]
-    type_str: String,
-    cols: u16,
-    rows: u16,
+enum WsAction {
+    None,
+    Resize { cols: u16, rows: u16 },
+    Heartbeat(Option<String>),
+    Terminate,
+}
+
+fn value_string(object: &json::Object, key: &str) -> Option<String> {
+    match object.get(key) {
+        Some(json::Value::String(value)) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn value_u16(object: &json::Object, key: &str) -> Option<u16> {
+    match object.get(key) {
+        Some(json::Value::Number(json::Number::U64(value))) => u16::try_from(*value).ok(),
+        Some(json::Value::Number(json::Number::I64(value))) => u16::try_from(*value).ok(),
+        _ => None,
+    }
+}
+
+fn parse_control(text: &str) -> Option<(String, json::Object)> {
+    let value: json::Value = json::from_str(text).ok()?;
+    let json::Value::Object(object) = value else {
+        return None;
+    };
+    let kind = match object.get("type") {
+        Some(json::Value::String(kind)) if !kind.is_empty() => kind.clone(),
+        _ => return None,
+    };
+    Some((kind, object))
 }
 
 fn handle_ws_message(
     msg: Message,
     pty_writer: &Arc<Mutex<Box<dyn Write + Send>>>,
-) -> Result<Option<NeedResize>, String> {
-    #[derive(Serialize, Deserialize, Debug, Clone)]
-    struct HeartBeat {
-        #[serde(rename = "type")]
-        type_str: String,
-        timestamp: String,
-    }
-
+) -> Result<WsAction, String> {
     match msg {
         Message::Text(text) => {
-            if miniserde::json::from_str::<HeartBeat>(text.as_ref()).is_ok() {
-                return Ok(None);
-            }
-            if let Ok(resize) = miniserde::json::from_str::<NeedResize>(text.as_ref()) {
-                return Ok(Some(resize));
+            if let Some((kind, object)) = parse_control(text.as_str()) {
+                return match kind.as_str() {
+                    "resize" => {
+                        let cols = value_u16(&object, "cols").unwrap_or(0);
+                        let rows = value_u16(&object, "rows").unwrap_or(0);
+                        if cols > 0 && rows > 0 {
+                            Ok(WsAction::Resize { cols, rows })
+                        } else {
+                            Ok(WsAction::None)
+                        }
+                    }
+                    "heartbeat" => Ok(WsAction::Heartbeat(
+                        value_string(&object, "id").filter(|id| !id.is_empty()),
+                    )),
+                    "input" => {
+                        if let Some(input) = value_string(&object, "input") {
+                            if !input.is_empty() {
+                                pty_writer
+                                    .lock()
+                                    .unwrap()
+                                    .write_all(input.as_bytes())
+                                    .map_err(|e| format!("Failed to write to PTY: {e}"))?;
+                            }
+                        }
+                        Ok(WsAction::None)
+                    }
+                    "terminate" | "close" => Ok(WsAction::Terminate),
+                    _ => Ok(WsAction::None),
+                };
             }
             pty_writer
                 .lock()
@@ -185,9 +270,9 @@ fn handle_ws_message(
                 .map_err(|e| format!("Failed to write to PTY: {e}"))?;
         }
         Message::Close(_) => {
-            return Err(String::from("WebSocket connection closed"));
+            return Ok(WsAction::Terminate);
         }
         _ => {}
     }
-    Ok(None)
+    Ok(WsAction::None)
 }

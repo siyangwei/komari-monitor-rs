@@ -6,7 +6,6 @@ use tokio::process::Command;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct RemoteExec {
-    message: String,
     task_id: String,
     command: String,
 }
@@ -65,12 +64,18 @@ pub async fn exec_command(
         finished_at,
     };
 
-    let json_string = json::to_string(&reply);
+    let params = json::to_string(&reply);
+    let json_string =
+        crate::protocol::notification(crate::protocol::METHOD_AGENT_TASK_RESULT, &params);
     #[cfg(feature = "ureq-support")]
     {
         use crate::utils::create_ureq_agent;
         let agent = create_ureq_agent(*ignore_unsafe_cert);
-        if let Ok(req) = agent.post(callback_url).send(&json_string) {
+        if let Ok(req) = agent
+            .post(callback_url)
+            .header("Content-Type", "application/json")
+            .send(&json_string)
+        {
             if req.status().is_success() {
                 Ok(())
             } else {
