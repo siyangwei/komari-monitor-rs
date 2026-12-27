@@ -1,5 +1,8 @@
 name: Android Build
 
+permissions:
+  contents: write
+
 # 仅用于 Android 目标的交叉编译（默认构建 ureq 版本；
 # nyquest 的 curl 后端无法方便地交叉编译到 Android，故不在此构建）
 # 最低支持 Android 7.0（API 24）：bionic 从 API 23 起提供 openpty、

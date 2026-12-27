@@ -1,5 +1,8 @@
 name: Cross Build
 
+permissions:
+  contents: write
+
 on:
   workflow_dispatch:
 
